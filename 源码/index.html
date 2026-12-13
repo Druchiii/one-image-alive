@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一张图，活了</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#08070b;overflow:hidden;font-family:"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",sans-serif;color:#efeaf4}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:none;touch-action:none}
+.ui{position:fixed;left:36px;bottom:32px;display:flex;gap:26px;align-items:center;font-size:14px;transition:opacity .5s}
+.ui.hide{opacity:0}
+.lamps{display:flex;gap:12px}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.lamp{width:26px;height:26px;border-radius:50%;background:var(--c);box-shadow:0 0 14px var(--c);opacity:.5;transition:.2s}
+.lamp.on{opacity:1;outline:1.5px solid #fff;outline-offset:4px}
+.tg{padding:8px 16px;border-radius:99px;background:rgba(255,255,255,.1)}.tg.on{background:#efeaf4;color:#0c0a10}
+label{display:flex;align-items:center;gap:10px}input[type=range]{width:120px;accent-color:#efeaf4}
+button:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:3px}
+@media(max-width:640px){.ui{left:16px;right:16px;bottom:18px;gap:14px;flex-wrap:wrap}input[type=range]{width:84px}}
+</style></head><body>
+<canvas id="c" aria-label="可以用鼠标打光的人像"></canvas>
+<div class="ui" id="ui">
+ <div class="lamps" id="lamps"></div>
+ <button class="tg" id="split">拆开图层</button>
+ <label>风 <input id="wind" type="range" min="0" max="2" step="0.01" value="1"></label>
+</div>
+<script>
+/* 一张静态图 → Nano Banana 3 拆出的图层 + 法线图 → 这个网页。没有视频，没有 3D 模型。
+   想换成自己的图：替换 IMG 里的 5 张图层、法线图和飘动权重（白=飘得多，R 薄纱 / G 后发 / B 前发）。 */
+const IMG=/*IMG*/{bg:'img/bg.webp',hb:'img/hair_back.webp',bd:'img/body.webp',og:'img/organza.webp',hf:'img/hair_front.webp',nm:'img/normal.jpg',sw:'img/sway.webp'}/*END*/;
+const LAMPS=[['烛光',[1,.64,.33],'#ffb066'],['冷光',[.42,.68,1],'#7db8ff'],['红光',[1,.22,.34],'#ff4a66'],['白光',[1,.95,.9],'#fff3e6']];
+const cv=document.getElementById('c'),gl=cv.getContext('webgl2',{antialias:false,preserveDrawingBuffer:true,alpha:false});
+const VS='#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.,1.);}';
+const FS='#version 300 es\n'+`precision highp float;
+uniform vec2 R;uniform float T,wind,ex,amb,pw,gust,zoom,yaw,pit;uniform vec2 ctr,M;uniform vec3 col;uniform float lz,sp,raw,nv,hl,hla,clay,chk,wy;uniform vec4 la;uniform vec2 ogo;
+uniform sampler2D bg,hb,bd,og,hf,nm,sw;out vec4 o;
+const vec2 S=vec2(1664.,2496.);
+float h1(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}
+float ns(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y);}
+vec4 tx(sampler2D t,vec2 p){vec2 u=p/S;vec4 c=texture(t,u);vec2 e=step(vec2(.001),u)*step(u,vec2(.999));c.a*=e.x*e.y;return c*vec4(1,1,1,1);}
+/* 图层平面：把屏幕像素投到第 k 层上（拆开时各层前后错开） */
+vec2 pl(vec2 s,float z,out float ok){
+  vec3 ro=vec3(0,0,-3600.),rd=normalize(vec3(s,3600.));
+  float cy=cos(yaw),sy=sin(yaw),cx=cos(pit),sx=sin(pit);
+  mat3 A=mat3(cy,0.,-sy, 0.,1.,0., sy,0.,cy),B=mat3(1.,0.,0., 0.,cx,sx, 0.,-sx,cx);
+  mat3 Q=transpose(B*A);vec3 o2=Q*ro,d2=Q*rd;float t=(z-o2.z)/d2.z;ok=step(0.,t);vec3 q=o2+d2*t;return q.xy/zoom+ctr;}
+vec3 N(vec2 p){vec3 n=texture(nm,p/S).rgb;n=vec3(1.-2.*n.r,2.*n.g-1.,2.*n.b-1.);return n/max(length(n),.2);}
+vec3 lit(vec3 c0,vec2 p,float lift,float gm){
+  vec3 n=N(p),c=mix(c0,vec3(.66),clay);gm*=1.-clay;vec3 v=vec3(M.x-p.x,-(M.y-p.y),lz-lift);float d=length(v);v/=d;float nl=dot(n,v);
+  float df=pow(clamp(nl*.86+.14,0.,1.),1.3),at=pw/(1.+pow(d/620.,2.2));vec3 H=v+vec3(0,0,1);H/=max(length(H),1e-3);float sp=clamp(dot(n,H),0.,1.);
+  float l=dot(c,vec3(.33)),sat=max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)),gw=clamp((l-.42)/.3,0.,1.)*clamp(1.-sat*3.,0.,1.)*gm;
+  float tw=.6+.8*h1(floor(p/5.)+floor(T*5.));
+  vec3 r2=normalize(vec3(-.75,.25,-.12));float rim=pow(clamp(dot(n,r2)+.1,0.,1.),2.)*.20;
+  vec3 r=c*(amb+rim*vec3(.55,.7,1.)*(.4+amb))+c*df*at*3.1*col+at*col*(pow(sp,60.)*(.05+1.5*gw*tw)+pow(sp,16.)*.05);
+  r=mix(r,c0,raw);vec3 nc=texture(nm,p/S).rgb;float k=smoothstep(.16,.42,hl*n.x);nc=mix(nc,vec3(dot(nc,vec3(.33)))*.30,hla*(1.-k));nc*=1.+.25*hla*k;
+  float q=p.y+.35*p.x,m=smoothstep(-30.,30.,wy-q);r=mix(r,nc,nv*m);r+=nv*vec3(.8,.7,1.)*exp(-pow((wy-q)/16.,2.))*.9;return r;}
+void over(inout vec3 a,vec4 l,vec3 c){a=mix(a,c,l.a);}
+void main(){
+  vec2 s=vec2(gl_FragCoord.x,R.y-gl_FragCoord.y)-R*.5;float ok;vec2 q1=s/zoom+ctr;float q0=q1.y+.35*q1.x;float e=ex;
+  float z0=0.,z1=-e*sp,z2=z1*2.,z3=z1*3.,z4=z1*4.;float mid=e*sp*2.5;
+  vec2 q=pl(s,mid+z0,ok);
+  /* 背景墙 */
+  vec2 wp=s/zoom+ctr;vec3 wall=vec3(.60,.585,.60)*(.93+.10*ns(wp*.004)+.03*ns(wp*.05));
+  vec3 wv=vec3(M.x-wp.x,-(M.y-wp.y),lz+260.);float wd=length(wv);float wa=pw/(1.+pow(wd/760.,2.4))*(wv.z/wd);
+  vec2 so=(wp-M)*.10+vec2(-30.,30.);vec2 su=(wp-so)/S;float sh=0.;
+  if(su.x>0.&&su.x<1.&&su.y>0.&&su.y<1.){vec2 sf=smoothstep(vec2(0.),vec2(.12,.05),su)*smoothstep(vec2(0.),vec2(.12,.05),1.-su);sh=(textureLod(bd,su,5.2).a*.75+textureLod(og,su,5.2).a*.35+textureLod(bd,su,6.5).a*.2)*sf.x*sf.y;}
+  vec3 C=wall*(amb*.34*(1.-.55*e)*vec3(.80,.78,.95)+wa*col*.62*(1.-.8*clamp(sh,0.,1.)*(1.-e)));
+  C=mix(C,texture(bg,wp/S).rgb,raw*(1.-chk));
+  {float q=wp.y+.35*wp.x,m=smoothstep(-30.,30.,wy-q);vec2 d=(wp-vec2(900.,760.))/vec2(1150.,900.);C=mix(C,vec3(.030,.022,.06)+vec3(.15,.10,.30)*exp(-dot(d,d)*1.6),nv*m);}
+  {vec2 k=floor((wp+vec2(T*26.,T*10.))/74.);float b=mod(k.x+k.y,2.);C=mix(C,mix(vec3(.17,.16,.20),vec3(.42,.40,.47),b)+pw*col*.5*exp(-pow(length(wp-M)/420.,2.)),chk);}
+  float g=1.+.55*gust;float br=sin(T*1.5)*.5+.5;
+  /* 拆开时的玻璃框 */
+  #define EDGE(P) {vec2 a_=abs(P-S*.5)-S*.5;float m_=max(a_.x,a_.y);C+=e*vec3(.8,.82,1.)*(smoothstep(5.,0.,abs(m_))*.5+step(m_,0.)*.016);}
+  /* 1 后发 */
+  vec2 p=q;if(e>.001){p=pl(s,mid+z1,ok);EDGE(p)}
+  float w=(tx(sw,p).g*tx(sw,p).a);float a=T*1.7-p.y*.0042;p-=wind*g*w*vec2(-46.+34.*sin(a)+16.*sin(a*2.1+p.x*.006),-10.+10.*sin(a*1.3));
+  vec4 l=tx(hb,p);l.a*=la.x;over(C,l,lit(l.rgb,p,0.,0.));
+  /* 2 人物：呼吸 + 裙摆 */
+  p=q;if(e>.001){p=pl(s,mid+z2,ok);EDGE(p)}
+  {float ch=exp(-dot((p-vec2(840.,860.))/vec2(330.,230.),(p-vec2(840.,860.))/vec2(330.,230.)));p-=(p-vec2(840.,1000.))*.0085*br*ch;p.y+=2.2*br*smoothstep(1300.,700.,p.y);
+   float hm=smoothstep(1750.,2420.,p.y)*smoothstep(90.,330.,abs(p.x-860.));p.x-=wind*g*hm*9.*sin(T*1.6+p.y*.006);}
+  l=tx(bd,p);vec3 lc=lit(l.rgb,p,40.,1.);
+  /* 薄纱在身上的影子 */
+  {float ws=(tx(sw,p).r*tx(sw,p).a);float a3=T*1.9-p.y*.0046;vec2 p3=p-wind*g*ws*vec2(30.*sin(a3),8.*sin(a3*1.4));lc*=1.-.28*textureLod(og,(p3-ogo-vec2(-14.,16.))/S,3.5).a*(1.-e)*(1.-raw)*(1.-nv)*la.z;}
+  l.a*=la.y;over(C,l,lc);
+  /* 3 薄纱 */
+  p=q;if(e>.001){p=pl(s,mid+z3,ok);EDGE(p)}
+  p.y+=2.2*br*smoothstep(1300.,700.,p.y)*(1.-e);w=(tx(sw,p).r*tx(sw,p).a);a=T*1.9-p.y*.0046+p.x*.0016;
+  p-=wind*g*w*vec2(26.+46.*sin(a)+20.*sin(a*1.9+1.+p.x*.007)+7.*sin(a*3.7),-14.+15.*sin(a*1.4+.6)+6.*sin(a*2.9));
+  p-=ogo;l=tx(og,p);{vec3 c3=lit(l.rgb,p,70.,1.);float thr=pw/(1.+pow(length(M-p)/420.,2.));c3+=l.rgb*col*thr*.55*(1.-raw)*(1.-nv);l.a*=la.z;over(C,vec4(l.rgb,l.a),c3);}
+  /* 4 前发 */
+  p=q;if(e>.001){p=pl(s,mid+z4,ok);EDGE(p)}
+  w=(tx(sw,p).b*tx(sw,p).a);a=T*1.8-p.y*.005;p-=wind*g*w*vec2(-34.+38.*sin(a+.5)+14.*sin(a*2.3),-8.+9.*sin(a*1.2));
+  l=tx(hf,p);l.a*=la.w;over(C,l,lit(l.rgb,p,80.,0.));
+  /* 灯 */
+  float r=length((wp-M)*zoom);C+=(1.-nv)*(1.-raw)*pw*col*(exp(-r*r/90.)*2.6+exp(-r*r/3200.)*.42+exp(-r*r/60000.)*.085);
+  /* 浮尘 */
+  for(int i=0;i<3;i++){float k=float(i),sc=mix(150.,320.,k/2.);vec2 u=s/sc+vec2(T*(.05+.03*k)+k*7.,T*.06+k*3.)+(ctr*zoom)/sc*(.3+.25*k);vec2 id=floor(u),f=fract(u)-.5;float r1=h1(id+k*17.),r2=h1(id*1.7+k*5.);
+    vec2 c=(vec2(r1,r2)-.5)*.7+.06*sin(T*.8+r1*20.);float z=(1.2+r2*(2.+3.*k))/sc;float dd=length(f-c);float near=.06+1.2*exp(-dot(wp-M,wp-M)/(2.*420.*420.));
+    C+=(1.-raw)*step(.55,r1)*col*pw*near*smoothstep(z*1.4,z*.3,dd)*(.5-.13*k)*(.6+.4*sin(T*2.+r2*30.));}
+  vec2 vv=s/R;C*=1.-.5*dot(vv,vv)*(1.-raw);vec3 C0=C;C=max(C,0.);float mx=max(C.r,max(C.g,C.b));C+=(mx-C)*clamp((mx-1.)/4.,0.,.5);
+  C=mix(C,vec3(.62)+.38*(1.-exp(-(C-.62)/.42)),step(vec3(.62),C));C=mix(C,C0,max(raw,nv*step(q0,wy)));C+=(h1(gl_FragCoord.xy+fract(T)*91.)-.5)*.016;o=vec4(C,1.);}`;
+function sh(t,s){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(x));return x}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,VS));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);const ap=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(ap);gl.vertexAttribPointer(ap,2,gl.FLOAT,false,0,0);
+const U=n=>gl.getUniformLocation(pr,n);
+async function tex(k,u){const im=new Image();im.src=IMG[k];await im.decode();gl.activeTexture(gl.TEXTURE0+u);gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,im);gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);gl.uniform1i(U(k),u)}
+/* 状态 */
+const st={lamp:0,split:false,wind:1,mx:.34,my:.36,touched:0};
+let ex=0,M=[500,900],col=[...LAMPS[0][1]],gust=0,yaw=0,pit=0;
+function view(w,h){const p=h/w>1.1;return p?{zoom:w/1250,ctr:[860,h/w>1.9?1180:1080]}:{zoom:h/1500,ctr:[860,830]}}
+function draw(t,o={}){ // o 用来录片：{w,h,M:[屏幕x,y],col,ex,wind,amb,pw,zoom,ctr,yaw,pit,gust}
+ const w=cv.width,h=cv.height,v=view(w,h),z=(o.zoom??v.zoom)*(1-(o.zk??.42)*ex),c=(o.ctr??v.ctr).map((x,i)=>x+([832,1248][i]-x)*ex);
+ gl.viewport(0,0,w,h);gl.uniform2f(U('R'),w,h);gl.uniform1f(U('T'),t);gl.uniform1f(U('wind'),o.wind??st.wind);gl.uniform1f(U('ex'),ex);gl.uniform1f(U('amb'),(o.amb??.13)+.75*ex);gl.uniform1f(U('pw'),o.pw??1);gl.uniform1f(U('gust'),o.gust??gust);
+ gl.uniform1f(U('zoom'),z);gl.uniform2f(U('ctr'),c[0],c[1]);gl.uniform1f(U('yaw'),yaw);gl.uniform1f(U('pit'),pit);gl.uniform2f(U('M'),M[0],M[1]);gl.uniform3f(U('col'),...col);gl.uniform1f(U('lz'),o.lz??230);for(const k of['raw','nv','hl','hla','clay','chk'])gl.uniform1f(U(k),o[k]??0);gl.uniform1f(U('sp'),o.sp??560);gl.uniform1f(U('wy'),o.wy??1e5);gl.uniform4f(U('la'),...(o.la??[1,1,1,1]));gl.uniform2f(U('ogo'),...(o.ogo??[0,0]));gl.drawArrays(gl.TRIANGLES,0,3);return{z,c}}
+let last=0;
+function loop(ms){const t=ms/1000,dt=Math.min(.05,t-last);last=t;const dpr=Math.min(devicePixelRatio||1,2),w=Math.round(innerWidth*dpr),h=Math.round(innerHeight*dpr);if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+ const k=1-Math.exp(-dt*7),v=view(w,h);if(t-st.touched>4&&!st.split){st.mx=.5+.24*Math.sin(t*.55);st.my=.36+.16*Math.sin(t*.83+1)}
+ const tx=(st.mx-.5)*w/v.zoom+v.ctr[0],ty=(st.my-.5)*h/v.zoom+v.ctr[1];const ox=M[0];M[0]+=(tx-M[0])*k;M[1]+=(ty-M[1])*k;gust+=(Math.min(1.5,Math.abs(M[0]-ox)/18)-gust)*(1-Math.exp(-dt*2));
+ for(let i=0;i<3;i++)col[i]+=(LAMPS[st.lamp][1][i]-col[i])*k;ex+=((st.split?1:0)-ex)*(1-Math.exp(-dt*3.2));if(ex<.002&&!st.split)ex=0;
+ yaw+=((st.split?.62+(st.mx-.5)*.5:(st.mx-.5)*.05)-yaw)*(1-Math.exp(-dt*3.2));pit+=((st.split?(st.my-.5)*.25:(st.my-.5)*.03)-pit)*(1-Math.exp(-dt*3.2));draw(t);requestAnimationFrame(loop)}
+const ui=document.getElementById('ui'),lb=document.getElementById('lamps');
+LAMPS.forEach(([n,,h],i)=>{const b=document.createElement('button');b.className='lamp'+(i?'':' on');b.style.setProperty('--c',h);b.title=n;b.setAttribute('aria-label',n);b.onclick=()=>{st.lamp=i;[...lb.children].forEach((x,j)=>x.classList.toggle('on',j===i))};lb.append(b)});
+document.getElementById('split').onclick=e=>{st.split=!st.split;e.target.classList.toggle('on',st.split);e.target.textContent=st.split?'合上图层':'拆开图层'};
+document.getElementById('wind').oninput=e=>st.wind=+e.target.value;
+addEventListener('pointermove',e=>{st.mx=e.clientX/innerWidth;st.my=e.clientY/innerHeight;st.touched=performance.now()/1000});
+window.ready=(async()=>{await Promise.all(Object.keys(IMG).map((k,i)=>tex(k,i)));if(!location.search.includes('cap'))requestAnimationFrame(loop);return true})();
+window.cap={frame(t,o){if(cv.width!==o.w){cv.width=o.w;cv.height=o.h}ex=o.ex??0;yaw=o.yaw??0;pit=o.pit??0;M=o.M;col=o.col;draw(t,o)}};
+</script></body></html>
